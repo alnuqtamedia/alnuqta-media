@@ -230,9 +230,18 @@ async function uploadMany(files,kind,stateId){const list=Array.from(files||[]);i
 function studioUrl(a){const base='https://alnuqtamedia.github.io/alnuqta-social-studio/';const q=new URLSearchParams({source:'alnuqta-newsroom',article_id:a.id||'',title:a.title||'',excerpt:a.excerpt||'',url:'https://alnuqtamedia.com/newsroom.html?id='+(a.id||'')});return base+'?'+q.toString()}
 function updateStudioButton(a){const b=$('openStudio'),h=$('studioHint');if(!b||!h)return;const show=!!(a&&a.id);b.style.display=show?'inline-flex':'none';h.style.display=show?'block':'none';b.onclick=show?()=>window.open(studioUrl(a),'_blank','noopener'):null}
 function reset(){ sourceEditBaseline=[];$('restoreSources').hidden=true;$('articleId').value='';removeCoverRequested=false;$('removeCover').style.display='none';updateStudioButton(null);$('formTitle').textContent='مادة جديدة';['title','subtitle','excerpt','image','readingTime','sources','methodology','rightOfReply','body','writerName','editorName','photographerName','videographerName','designerName','coverCaption','coverCredit','videoLinks'].forEach(id=>$(id).value='');$('coverCreditType').value='';updateCoverCredit();['coverFile','galleryFiles','videoFiles'].forEach(id=>$(id).value='');['writerId','editorId','photographerId','videographerId','designerId'].forEach(id=>{if($(id))$(id).value=''});['coverUploadState','galleryUploadState','videoUploadState'].forEach(id=>$(id).textContent='');$('category').value='';$('section').value='news';$('articleStatus').value='draft'}
+function repairedPreviewUrl(value){
+ try{
+  const u=new URL(value,location.href);
+  const repaired={'iraq-oil-dollar-money-laundering-2026-12-31.png':'iraq-oil-dollar-money-laundering-2026-12-31.webp','baghdad-kataib-accountability-2026-12-27.png':'baghdad-kataib-accountability-2026-12-27.webp'};
+  const name=u.pathname.split('/').pop();
+  if(u.protocol==='https:'&&u.hostname==='raw.githubusercontent.com'&&u.pathname.startsWith('/alnuqtamedia/alnuqta-media/')&&Object.hasOwn(repaired,name))return new URL('../assets/editorial/'+repaired[name],location.href).href;
+ }catch{}
+ return value;
+}
 function renderMediaPreview(a={}){
  const cover=a.cover_image_url||a.image||$('image')?.value||'';
- $('coverPreview').innerHTML=cover?`<img src="${esc(cover)}" alt="معاينة الصورة البارزة" style="max-width:260px;max-height:160px;object-fit:cover;border-radius:10px;margin-top:8px">`:'';
+ $('coverPreview').innerHTML=cover?`<img src="${esc(repairedPreviewUrl(cover))}" alt="معاينة الصورة البارزة" style="max-width:260px;max-height:160px;object-fit:cover;border-radius:10px;margin-top:8px">`:'';
  const gallery=Array.isArray(a.gallery)?a.gallery.filter(x=>x&&x.url):[];
  $('galleryPreview').innerHTML=gallery.length?`<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">${gallery.map(x=>`<img src="${esc(x.url)}" alt="" style="width:90px;height:70px;object-fit:cover;border-radius:8px">`).join('')}</div>`:'';
  const videos=Array.isArray(a.videos)?a.videos.filter(x=>x&&x.url):[];
