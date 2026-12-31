@@ -43,6 +43,8 @@ digest=$(sha256sum "$work/backup.zip.age" | cut -d ' ' -f1)
 key="alnuqta-backups/$(date -u +%Y/%m/%d)/$(date -u +%Y%m%dT%H%M%SZ)-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}.zip.age"
 until_date=$(date -u -d '+30 days' +%Y-%m-%dT%H:%M:%SZ)
 export AWS_ACCESS_KEY_ID="$B2_ACCESS_KEY" AWS_SECRET_ACCESS_KEY="$B2_SECRET_KEY" AWS_DEFAULT_REGION="$B2_REGION"
+# Avoid hidden API retry multiplication on the B2 free-tier account.
+export AWS_MAX_ATTEMPTS=1
 aws --endpoint-url "$B2_ENDPOINT" s3api put-object --bucket "$B2_BUCKET" --key "$key" --body "$work/backup.zip.age" --metadata "sha256=$digest" --object-lock-mode COMPLIANCE --object-lock-retain-until-date "$until_date" > "$work/upload.json"
 version=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["VersionId"])' "$work/upload.json")
 aws --endpoint-url "$B2_ENDPOINT" s3api get-object-retention --bucket "$B2_BUCKET" --key "$key" --version-id "$version" > "$work/retention.json"

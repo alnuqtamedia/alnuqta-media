@@ -61,22 +61,116 @@ def ordered_unique_records(items, prefix, known):
         yield key, unique[key]
 
 
+# A free-tier daily run must leave room for the emergency ZIP, other clients,
+# and provider-side accounting. This is a nominal per-run request bound, not
+# an account-wide usage counter. New data gets an immediate full roundtrip;
+# old data rotates across seven UTC days.
+AUDIT_DAYS = 7
+READ_BUDGET = 1000
+BYTE_BUDGET = 500_000_000
+RECENT_DAYS = 2
+
+
+def utc_timestamp(value):
+    return datetime.fromisoformat(value.replace('Z', '+00:00')).astimezone(timezone.utc)
+
+
+def audit_slot(key):
+    return int(sha256(key.encode('utf-8')), 16) % AUDIT_DAYS
+
+
+def recent_object(item, now):
+    # Recheck recent uploads, including ones a failed previous run might have
+    # written but not finished verifying. Missing timestamps are conservative.
+    try:
+        age = now - utc_timestamp(item['LastModified'])
+        return age <= timedelta(days=RECENT_DAYS)
+    except (KeyError, ValueError, TypeError, AttributeError):
+        return True
+
+
+def plan_archive(items, prefix, known, now, *, external_only=False,
+                 read_budget=READ_BUDGET, byte_budget=BYTE_BUDGET):
+    """Plan new writes and one rotating full-byte audit, without remote I/O."""
+    unique = dict(ordered_unique_records(items, prefix, known))
+    reads = downloaded = 0
+    new = []
+    due = []
+    deferred_new = deferred_due = 0
+
+    def reserve(cost, size):
+        nonlocal reads, downloaded
+        if size < 0:
+            raise ValueError('Invalid archive object size')
+        if reads + cost > read_budget or downloaded + size > byte_budget:
+            return False
+        reads += cost
+        downloaded += size
+        return True
+
+    for key, value in unique.items():
+        if key in known:
+            continue
+        size = value.stat().st_size if isinstance(value, Path) else len(value)
+        # Conservative upper estimate for age's header and authenticated chunks.
+        estimate = size + (size // 65536 + 1) * 32 + 65536
+        if reserve(2, estimate):
+            new.append((key, value))
+        else:
+            deferred_new += 1
+
+    prior = set(known) & set(unique) if external_only else set(known)
+    slot = now.date().toordinal() % AUDIT_DAYS
+    recent = {key for key in prior if recent_object(known[key], now)}
+    scheduled = {key for key in prior if audit_slot(key) == slot}
+    required = recent | scheduled
+    # Recent potentially incomplete uploads first, then this UTC day's shard.
+    for key in sorted(required, key=lambda key: (key not in recent, key)):
+        size = int(known[key]['Size'])
+        if reserve(3, size):
+            due.append(key)
+        else:
+            deferred_due += 1
+    return {
+        'new': new, 'due': due, 'slot': slot,
+        'prior': len(prior), 'not_due': len(prior - required),
+        'deferred_new': deferred_new, 'deferred_due': deferred_due,
+        'planned_reads': reads, 'planned_bytes': downloaded,
+    }
+
+
 def preserve(root, external_only=False):
     bucket = os.environ['B2_ARCHIVE_BUCKET']
     if bucket == os.environ['B2_BUCKET']:
         raise ValueError('Preservation must use a separate bucket without expiry rules')
     base = ['aws', '--endpoint-url', os.environ['B2_ENDPOINT'], '--output', 'json', 's3api']
     prefix = preservation_prefix(os.environ['BACKUP_AGE_RECIPIENT'])
+    # Do not allow automatic retries to multiply the nominal read budget.
+    os.environ['AWS_MAX_ATTEMPTS'] = '1'
     listing = json.loads(subprocess.check_output(base + ['list-objects-v2', '--bucket', bucket, '--prefix', prefix]))
-    known = {item['Key'] for item in listing.get('Contents', [])}
+    known = {item['Key']: item for item in listing.get('Contents', [])}
+    now = datetime.now(timezone.utc)
+    items = external_records(root) if external_only else records(root)
+    plan = plan_archive(items, prefix, known, now, external_only=external_only)
+    print('Archive plan: UTC shard=' + str(plan['slot'] + 1) + '/' + str(AUDIT_DAYS)
+          + '; new=' + str(len(plan['new'])) + '; due=' + str(len(plan['due']))
+          + '; historical=' + str(plan['prior']) + '; not_due=' + str(plan['not_due'])
+          + '; deferred_new=' + str(plan['deferred_new']) + '; deferred_due=' + str(plan['deferred_due'])
+          + '; planned_Class_B_reads=' + str(plan['planned_reads'])
+          + '; planned_download_bytes<=' + str(plan['planned_bytes']), flush=True)
     count = 0
     reused = 0
+    downloaded = 0
+    def reserve_download(size):
+        nonlocal downloaded
+        if size < 0 or downloaded + size > BYTE_BUDGET:
+            raise RuntimeError('Archive download budget exceeded before GET')
+        downloaded += size
     with tempfile.TemporaryDirectory() as directory:
         plain = Path(directory) / 'record'
         encrypted = Path(directory) / 'record.age'
         roundtrip = Path(directory) / 'roundtrip.age'
-        items = external_records(root) if external_only else records(root)
-        for key, value in ordered_unique_records(items, prefix, known):
+        for key, value in plan['new'] + [(key, None) for key in plan['due']]:
             if key in known:
                 head = json.loads(subprocess.check_output(base + ['head-object', '--bucket', bucket, '--key', key]))
                 version = head['VersionId']
@@ -85,6 +179,7 @@ def preserve(root, external_only=False):
                     '--key', key, '--version-id', version]))['Retention']
                 if retention.get('Mode') != 'COMPLIANCE' or datetime.fromisoformat(retention['RetainUntilDate'].replace('Z', '+00:00')) <= datetime.now(timezone.utc):
                     raise ValueError('Existing preservation object is not under an active Compliance lock')
+                reserve_download(int(head['ContentLength']))
                 subprocess.run(base + ['get-object', '--bucket', bucket, '--key', key, '--version-id', version,
                     str(roundtrip)], check=True, stdout=subprocess.DEVNULL)
                 if not digest or sha256(roundtrip) != digest:
@@ -106,13 +201,16 @@ def preserve(root, external_only=False):
                 '--key', key, '--version-id', version]))['Retention']
             if retention['Mode'] != 'COMPLIANCE' or datetime.fromisoformat(retention['RetainUntilDate'].replace('Z', '+00:00')) < datetime.fromisoformat(until):
                 raise ValueError('Preservation lock verification failed: requested=' + until + '; actual=' + str(retention))
+            reserve_download(encrypted.stat().st_size)
             subprocess.run(base + ['get-object', '--bucket', bucket, '--key', key, '--version-id', version,
                 str(roundtrip)], check=True, stdout=subprocess.DEVNULL)
             if sha256(roundtrip) != digest:
                 raise ValueError('Preservation roundtrip mismatch')
-            known.add(key)
             count += 1
-    print(f'Preservation: {count} new encrypted objects verified; {reused} existing objects reverified; no deletion performed.')
+    print(f'Preservation: {count} new encrypted objects fully verified; {reused} due historical objects reverified; {plan["not_due"]} historical objects not due today; no deletion performed.', flush=True)
+    if plan['deferred_new'] or plan['deferred_due']:
+        raise RuntimeError('Archive budget exhausted: new or due records deferred; run is incomplete')
+    print('Scheduled verification batch complete. This is not a full archive audit.', flush=True)
 
 
 if __name__ == '__main__':

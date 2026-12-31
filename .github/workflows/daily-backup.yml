@@ -1,11 +1,9 @@
 name: Daily encrypted backup
 on:
-  push:
-    branches: [main]
-    paths: ['scripts/backup-external-media.py', 'scripts/backup-restore-package.py']
+  # Code pushes run the offline backup validation, not an extra paid/quota-consuming backup.
   workflow_dispatch:
   schedule:
-    - cron: '23 23 * * *' # 02:23 Baghdad; schedules may be delayed.
+    - cron: '23 3 * * *' # 06:23 Baghdad, after the 00:00 UTC quota reset; schedules may be delayed.
 permissions:
   contents: read
 concurrency:

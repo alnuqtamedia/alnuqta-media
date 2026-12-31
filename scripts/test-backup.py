@@ -4,7 +4,7 @@ import json
 import tempfile
 import unittest
 from unittest.mock import patch
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.error import HTTPError
 import zipfile
 from pathlib import Path
@@ -72,6 +72,106 @@ class BackupTests(unittest.TestCase):
     def test_disallowed_or_invalid_embedded_image(self):
         for value in ['data:text/html;base64,YQ==','data:image/png;base64,@@@@']:
             with self.assertRaises(ValueError): external.local_media(value)
+
+    def test_weekly_archive_shards_cover_every_historical_key(self):
+        now=datetime(2026,12,31,4,tzinfo=timezone.utc)
+        prefix='editorial/test/'
+        known={prefix+'media/'+str(i)+'.age':{'Size':100,'LastModified':'2026-12-01T00:00:00Z'} for i in range(1000)}
+        seen=set()
+        for day in range(7):
+            plan=preserve.plan_archive([],prefix,known,now+timedelta(days=day))
+            self.assertEqual(plan['deferred_due'],0)
+            self.assertLessEqual(plan['planned_reads'],1000)
+            self.assertEqual(plan['planned_reads'],3*len(plan['due']))
+            self.assertFalse(seen.intersection(plan['due']))
+            seen.update(plan['due'])
+        self.assertEqual(seen,set(known))
+    def test_archive_new_uploads_prioritized_and_deduplicated(self):
+        now=datetime(2026,12,31,4,tzinfo=timezone.utc)
+        prefix='editorial/test/'
+        recent=prefix+'media/recent.age'
+        known={recent:{'Size':100,'LastModified':'2026-12-30T04:00:00Z'}}
+        plan=preserve.plan_archive([('media',b'new'),('media',b'new')],prefix,known,now,read_budget=2)
+        self.assertEqual(len(plan['new']),1)
+        self.assertEqual(plan['deferred_new'],0)
+        self.assertEqual(plan['due'],[])
+        self.assertEqual(plan['deferred_due'],1)
+        self.assertEqual(plan['planned_reads'],2)
+    def test_archive_caps_report_deferred_new_and_due(self):
+        now=datetime(2026,12,31,4,tzinfo=timezone.utc)
+        prefix='editorial/test/'
+        known={prefix+'media/recent.age':{'Size':100,'LastModified':'2026-12-30T04:00:00Z'}}
+        plan=preserve.plan_archive([('media',b'a'),('media',b'b')],prefix,known,now,read_budget=1)
+        self.assertEqual(plan['deferred_new'],2)
+        self.assertEqual(plan['deferred_due'],1)
+        self.assertEqual(plan['planned_reads'],0)
+    def test_archive_recent_objects_rechecked_outside_shard(self):
+        now=datetime(2026,12,31,4,tzinfo=timezone.utc)
+        prefix='editorial/test/'
+        key=next(prefix+'media/'+str(i)+'.age' for i in range(100) if preserve.audit_slot(prefix+'media/'+str(i)+'.age')!=now.date().toordinal()%7)
+        known={key:{'Size':100,'LastModified':'2026-12-30T04:00:00Z'}}
+        plan=preserve.plan_archive([],prefix,known,now)
+        self.assertEqual(plan['due'],[key])
+        self.assertEqual(plan['not_due'],0)
+    def test_archive_byte_budget_defers_oversized_files(self):
+        now=datetime(2026,12,31,4,tzinfo=timezone.utc)
+        prefix='editorial/test/'
+        known={prefix+'media/recent.age':{'Size':1000,'LastModified':'2026-12-30T04:00:00Z'}}
+        plan=preserve.plan_archive([('media',b'data')],prefix,known,now,byte_budget=500)
+        self.assertEqual(plan['deferred_new'],1)
+        self.assertEqual(plan['deferred_due'],1)
+        self.assertEqual(plan['planned_bytes'],0)
+    def test_external_only_does_not_audit_unrelated_archive(self):
+        now=datetime(2026,12,31,4,tzinfo=timezone.utc)
+        prefix='editorial/test/'
+        key=prefix+'media/'+preserve.sha256(b'current')+'.age'
+        known={key:{'Size':100,'LastModified':'2026-12-30T04:00:00Z'},
+               prefix+'articles/old.age':{'Size':100,'LastModified':'2026-12-30T04:00:00Z'}}
+        plan=preserve.plan_archive([('media',b'current')],prefix,known,now,external_only=True)
+        self.assertEqual(plan['due'],[key])
+        self.assertEqual(plan['prior'],1)
+    def test_archive_reads_follow_exact_version_and_fail_if_unverified(self):
+        now=datetime.now(timezone.utc)
+        recipient='test-recipient'
+        prefix=preserve.preservation_prefix(recipient)
+        old=prefix+'media/old.age'
+        new=prefix+'media/'+preserve.sha256(b'new')+'.age'
+        cipher=b'encrypted'
+        valid_until=(now+timedelta(days=400)).isoformat()
+        known=[{'Key':old,'Size':len(cipher),'LastModified':now.isoformat()}]
+        calls=[]
+        def output(command):
+            op=command[command.index('s3api')+1]; calls.append(op)
+            if op=='list-objects-v2': return json.dumps({'Contents':known}).encode()
+            if op=='head-object': return json.dumps({'VersionId':'old-version','Metadata':{'sha256':preserve.sha256(cipher)},'ContentLength':len(cipher)}).encode()
+            if op=='put-object':
+                self.assertEqual(command[command.index('--key')+1],new)
+                self.assertEqual(command[command.index('--object-lock-mode')+1],'COMPLIANCE')
+                return b'{"VersionId":"new-version"}'
+            if op=='get-object-retention':
+                self.assertIn(command[command.index('--version-id')+1],('old-version','new-version'))
+                return json.dumps({'Retention':{'Mode':'COMPLIANCE','RetainUntilDate':valid_until}}).encode()
+            raise AssertionError(op)
+        def run(command,**kwargs):
+            if command[0]=='age':
+                Path(command[command.index('-o')+1]).write_bytes(cipher)
+                return
+            op=command[command.index('s3api')+1]; calls.append(op)
+            self.assertEqual(op,'get-object')
+            version=command[command.index('--version-id')+1]
+            key=command[command.index('--key')+1]
+            self.assertEqual(version,'new-version' if key==new else 'old-version')
+            Path(command[-1]).write_bytes(cipher)
+        env={'B2_ARCHIVE_BUCKET':'archive','B2_BUCKET':'zip','B2_ENDPOINT':'https://example.invalid','BACKUP_AGE_RECIPIENT':recipient}
+        with patch.dict(preserve.os.environ,env),patch.object(preserve,'records',return_value=[('media',b'new')]),patch.object(preserve.subprocess,'check_output',side_effect=output),patch.object(preserve.subprocess,'run',side_effect=run):
+            preserve.preserve(self.root)
+        self.assertEqual(calls,['list-objects-v2','put-object','get-object-retention','get-object','head-object','get-object-retention','get-object'])
+        # A corrupted download must raise, never count as a verified batch.
+        def corrupt(command,**kwargs):
+            run(command,**kwargs)
+            if command[0]!='age': Path(command[-1]).write_bytes(b'corrupt')
+        with patch.dict(preserve.os.environ,env),patch.object(preserve,'records',return_value=[('media',b'new')]),patch.object(preserve.subprocess,'check_output',side_effect=output),patch.object(preserve.subprocess,'run',side_effect=corrupt):
+            with self.assertRaisesRegex(ValueError,'roundtrip mismatch'): preserve.preserve(self.root)
 
     def test_roundtrip_and_repackage(self):
         self.make()
