@@ -50,6 +50,17 @@ def preservation_prefix(recipient):
     return 'editorial/key-' + hashlib.sha256(recipient.encode('ascii')).hexdigest() + '/'
 
 
+def ordered_unique_records(items, prefix, known):
+    """Check each distinct content key once; upload new content before old rechecks."""
+    unique = {}
+    for kind, value in items:
+        key = f'{prefix}{kind}/{sha256(value)}.age'
+        unique.setdefault(key, value)
+    # A quota error while reverifying old objects must not block new captures first.
+    for key in sorted(unique, key=lambda key: key in known):
+        yield key, unique[key]
+
+
 def preserve(root, external_only=False):
     bucket = os.environ['B2_ARCHIVE_BUCKET']
     if bucket == os.environ['B2_BUCKET']:
@@ -64,8 +75,8 @@ def preserve(root, external_only=False):
         plain = Path(directory) / 'record'
         encrypted = Path(directory) / 'record.age'
         roundtrip = Path(directory) / 'roundtrip.age'
-        for kind, value in (external_records(root) if external_only else records(root)):
-            key = f'{prefix}{kind}/{sha256(value)}.age'
+        items = external_records(root) if external_only else records(root)
+        for key, value in ordered_unique_records(items, prefix, known):
             if key in known:
                 head = json.loads(subprocess.check_output(base + ['head-object', '--bucket', bucket, '--key', key]))
                 version = head['VersionId']

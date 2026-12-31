@@ -46,6 +46,33 @@ class BackupTests(unittest.TestCase):
         self.assertFalse((new + record).startswith(old))
         self.assertEqual(new, preserve.preservation_prefix('new-test-recipient'))
         self.assertTrue(new.startswith('editorial/key-'))
+    def test_repeated_content_verified_once_and_new_first(self):
+        prefix = 'editorial/test/'
+        previous = prefix + 'media/' + preserve.sha256(b'old') + '.age'
+        new = prefix + 'media/' + preserve.sha256(b'new') + '.age'
+        keys = list(preserve.ordered_unique_records([('media',b'old'),('media',b'old'),('media',b'new'),('media',b'new')],prefix,{previous}))
+        self.assertEqual(keys,[(new,b'new'),(previous,b'old')])
+    def test_embedded_image_captured_without_network(self):
+        (self.root/'articles.json').write_text(json.dumps([{'id':'embedded','image':'data:image/jpeg;base64,/9j/2Q=='}]))
+        def fail(url): raise AssertionError('must not fetch embedded data')
+        report=external.collect(self.root, fail)
+        self.assertTrue(report['complete_for_scope'])
+        self.assertEqual(report['records'][0]['capture_source'],'embedded_data')
+        self.assertEqual((self.root/report['records'][0]['path']).read_bytes(),bytes.fromhex('ffd8ffd9'))
+    def test_exact_local_repaired_asset_captured_without_network(self):
+        asset=self.root/'assets'/'editorial'/'iraq-oil-dollar-money-laundering-2026-12-31.webp'
+        asset.parent.mkdir(parents=True)
+        asset.write_bytes(b'repaired')
+        url=next(u for u in external.LOCAL_ASSETS if '48f7f7' in u)
+        (self.root/'articles.json').write_text(json.dumps([{'id':'repaired','image':url}]))
+        with patch.object(external,'REPO_ROOT',self.root):
+            report=external.collect(self.root,lambda url: (_ for _ in ()).throw(AssertionError('network called')))
+        self.assertTrue(report['complete_for_scope'])
+        self.assertEqual(report['records'][0]['capture_source'],'repository_display_copy')
+    def test_disallowed_or_invalid_embedded_image(self):
+        for value in ['data:text/html;base64,YQ==','data:image/png;base64,@@@@']:
+            with self.assertRaises(ValueError): external.local_media(value)
+
     def test_roundtrip_and_repackage(self):
         self.make()
         self.assertEqual(check.verify(self.zip), len(check.REQUIRED))

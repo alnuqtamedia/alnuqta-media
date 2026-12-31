@@ -56,13 +56,25 @@ PY
 aws --endpoint-url "$B2_ENDPOINT" s3api get-object --bucket "$B2_BUCKET" --key "$key" --version-id "$version" "$work/roundtrip.age" > /dev/null
 [[ "$(sha256sum "$work/roundtrip.age" | cut -d ' ' -f1)" == "$digest" ]]
 echo "Encrypted ZIP upload, 30-day Compliance lock and download checksum verified."
-python3 scripts/backup-preserve.py "$work/payload"
-age -d -i "$work/rehearsal.key" -o "$work/roundtrip.zip" "$work/roundtrip.age"
-python3 scripts/backup-restore-package.py "$work/roundtrip.zip"
-echo "Downloaded encrypted archive: decryption, image bytes and isolated editorial restore verified. Not a full managed-Supabase recovery."
+# Verify the emergency restore independently of long-term archive bandwidth.
+# Still attempt both stages and fail the job if either failed.
+restore_ok=1
+if age -d -i "$work/rehearsal.key" -o "$work/roundtrip.zip" "$work/roundtrip.age" && python3 scripts/backup-restore-package.py "$work/roundtrip.zip"; then
+  echo "Downloaded encrypted archive: decryption, image bytes and isolated editorial restore verified. Not a full managed-Supabase recovery."
+else
+  restore_ok=0
+  echo "::error::Emergency restore validation failed."
+fi
+preservation_ok=1
+if ! python3 scripts/backup-preserve.py "$work/payload"; then
+  preservation_ok=0
+  echo "::error::Long-term editorial preservation failed or was incomplete."
+fi
 python3 - "$work/payload/external-media.json" <<'COVERAGE'
 import json, sys
 if not json.load(open(sys.argv[1]))['complete_for_scope']:
     print('::error::Backup uploaded, but external image coverage is incomplete; inspect the encrypted coverage report.')
     sys.exit(1)
 COVERAGE
+
+[[ "$restore_ok" == 1 && "$preservation_ok" == 1 ]]
