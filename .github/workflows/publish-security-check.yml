@@ -1,6 +1,9 @@
 name: Isolated publication security check
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/publish-security-check.yml', 'scripts/test-publish-isolated.py']
 permissions:
   contents: read
 jobs:

@@ -38,6 +38,69 @@ try:
    except RuntimeError:failures.append(label);print('FAIL '+prefix+label+' expected_permission='+str(allowed).lower(),flush=True)
   return failures
  failures=matrix('live_')
+ # Exercise the full editorial lifecycle using the current live guard definitions
+ # in this disposable, networkless target. This is not a production Auth session.
+ lifecycle="""BEGIN;
+ SELECT set_config('test.role','writer',true);
+ SELECT set_config('test.aal','aal1',true);
+ INSERT INTO public.articles(id,status,title,body,category,section,sources,videos)
+ VALUES(2,'draft','Isolated test','Test body','news','news','[]','[]');
+ UPDATE public.articles SET status='review' WHERE id=2;
+ SELECT set_config('test.role','editor',true);
+ UPDATE public.articles SET status='ready' WHERE id=2;
+ SELECT set_config('test.aal','aal2',true);
+ DO $test$ BEGIN
+   BEGIN UPDATE public.articles SET status='published' WHERE id=2;
+     RAISE EXCEPTION 'EDITOR_PUBLICATION_UNEXPECTEDLY_ALLOWED';
+   EXCEPTION WHEN OTHERS THEN
+     IF SQLERRM='EDITOR_PUBLICATION_UNEXPECTEDLY_ALLOWED' THEN RAISE; END IF;
+   END;
+   IF (SELECT status FROM public.articles WHERE id=2)<>'ready' THEN RAISE EXCEPTION 'EDITOR_DENIAL_CHANGED_STATE'; END IF;
+ END $test$;
+ SELECT set_config('test.role','owner',true);
+ SELECT set_config('test.aal','aal1',true);
+ DO $test$ BEGIN
+   BEGIN UPDATE public.articles SET status='published' WHERE id=2;
+     RAISE EXCEPTION 'AAL1_PUBLICATION_UNEXPECTEDLY_ALLOWED';
+   EXCEPTION WHEN OTHERS THEN
+     IF SQLERRM='AAL1_PUBLICATION_UNEXPECTEDLY_ALLOWED' THEN RAISE; END IF;
+   END;
+   IF (SELECT status FROM public.articles WHERE id=2)<>'ready' THEN RAISE EXCEPTION 'AAL1_DENIAL_CHANGED_STATE'; END IF;
+ END $test$;
+ SELECT set_config('test.aal','aal2',true);
+ UPDATE public.articles SET cover_image_url='https://example.invalid/test.jpg' WHERE id=2;
+ DO $test$ BEGIN
+   BEGIN UPDATE public.articles SET status='published' WHERE id=2;
+     RAISE EXCEPTION 'MISSING_CREDIT_UNEXPECTEDLY_ALLOWED';
+   EXCEPTION WHEN OTHERS THEN
+     IF SQLERRM='MISSING_CREDIT_UNEXPECTEDLY_ALLOWED' THEN RAISE; END IF;
+   END;
+ END $test$;
+ UPDATE public.articles SET cover_image_credit='Synthetic test' WHERE id=2;
+ UPDATE public.articles SET status='published' WHERE id=2;
+ DO $test$ BEGIN
+   IF NOT EXISTS(SELECT 1 FROM public.articles WHERE id=2 AND status='published' AND published_at IS NOT NULL) THEN
+     RAISE EXCEPTION 'OWNER_PUBLICATION_FAILED';
+   END IF;
+ END $test$;
+ SELECT set_config('test.role','writer',true);
+ DO $test$ BEGIN
+   BEGIN UPDATE public.articles SET title='unauthorized edit' WHERE id=2;
+     RAISE EXCEPTION 'UNAUTHORIZED_EDIT_UNEXPECTEDLY_ALLOWED';
+   EXCEPTION WHEN OTHERS THEN
+     IF SQLERRM='UNAUTHORIZED_EDIT_UNEXPECTEDLY_ALLOWED' THEN RAISE; END IF;
+   END;
+   IF NOT EXISTS(SELECT 1 FROM public.articles WHERE id=2 AND status='published' AND title='Isolated test') THEN
+     RAISE EXCEPTION 'PUBLISHED_CONTENT_CHANGED';
+   END IF;
+ END $test$;
+ ROLLBACK;"""
+ try:
+  execute(lifecycle)
+  print('PASS isolated draft -> review -> ready -> denied editor/AAL1/missing credit -> owner AAL2 published -> denied unauthorized edit; rollback',flush=True)
+ except RuntimeError:
+  failures.append('editorial_lifecycle')
+  print('FAIL isolated editorial lifecycle',flush=True)
  print('SCOPE: exact current trigger/function definitions; mocked role/JWT; isolated database; no source writes. Not a full RLS/Auth or frozen archive restore.',flush=True)
  if failures:raise SystemExit(1)
 finally:
