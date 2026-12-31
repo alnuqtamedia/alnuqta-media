@@ -17,6 +17,12 @@ for(const file of ['../newsroom.html','../public/supabase-feed.js']){
  const context={URL,location:{href:'https://alnuqtamedia.com/articles/test.html',origin:'https://alnuqtamedia.com'}};
  vm.createContext(context);vm.runInContext(fn,context);
  assert.equal(context.displayImageUrl(source,640),mirror);
+ for(const name of ['iraq-oil-dollar-money-laundering-2026-12-31','baghdad-kataib-accountability-2026-12-27']){
+  const old='https://raw.githubusercontent.com/alnuqtamedia/alnuqta-media/oldcommit/assets/editorial/'+name+'.png';
+  const repaired='https://alnuqtamedia.com/assets/editorial/'+name+'.webp';
+  assert.equal(context.displayImageUrl(old,640),repaired);
+  assert(renderArticle(template,{...article,cover_image_url:old}).includes('content="'+repaired+'"'));
+ }
  assert.equal(context.displayImageUrl(source+'?cache=1',1280),mirror);
  assert.equal(context.displayImageUrl('https://example.com/unchanged.jpg',640),'https://example.com/unchanged.jpg');
 }
